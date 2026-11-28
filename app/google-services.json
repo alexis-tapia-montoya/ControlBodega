@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "699005974780",
+    "project_id": "controlbodega-b7e72",
+    "storage_bucket": "controlbodega-b7e72.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:699005974780:android:2a9949df6fb596d2f33f79",
+        "android_client_info": {
+          "package_name": "com.example.controlbodega"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCgWZK3GWOfkVBkVA7qnYCY1eZOAkFCFTs"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
