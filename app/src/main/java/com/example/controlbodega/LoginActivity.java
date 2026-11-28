@@ -32,6 +32,8 @@ import android.widget.Toast;
 import com.example.controlbodega.database.BodegaContract.UsuarioEntry;
 import com.example.controlbodega.database.BodegaDbHelper;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.FirebaseUser;
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.face.Face;
 import com.google.mlkit.vision.face.FaceDetection;
@@ -45,8 +47,8 @@ import java.util.concurrent.Executors;
 
 /**
  * Actividad de autenticación y gestión de operarios de ControlBodega.
- * Soporta acceso tradicional mediante credenciales en SQLite y reconocimiento facial
- * local en tiempo real utilizando CameraX y Google ML Kit Face Detection.
+ * Integra Firebase Authentication (persistencia de sesión con JWT) junto con
+ * respaldo local en SQLite y reconocimiento facial en tiempo real mediante CameraX y Google ML Kit.
  */
 public class LoginActivity extends AppCompatActivity {
 
@@ -58,6 +60,7 @@ public class LoginActivity extends AppCompatActivity {
     private static final String CLAVE_MAESTRA_ADMIN = "admin123";
     private static final int CODIGO_PERMISO_CAMARA = 200;
 
+    private FirebaseAuth mAuth;
     private BodegaDbHelper dbHelper;
     private ExecutorService cameraExecutor;
     private ProcessCameraProvider cameraProvider;
@@ -67,8 +70,8 @@ public class LoginActivity extends AppCompatActivity {
     private String usuarioParaRegistrarRostro = "";
 
     /**
-     * Inicializa la vista de inicio de sesión, aplica FLAG_SECURE para proteger credenciales
-     * y configura los escuchadores para autenticación manual, biométrica y alta de operarios.
+     * Inicializa la vista de inicio de sesión, instancia FirebaseAuth, aplica FLAG_SECURE
+     * y configura los escuchadores para autenticación cloud, local y biométrica.
      *
      * @param savedInstanceState Estado previo guardado de la actividad si fue recreada.
      */
@@ -81,6 +84,7 @@ public class LoginActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_login);
 
+        mAuth = FirebaseAuth.getInstance();
         dbHelper = new BodegaDbHelper(this);
         cameraExecutor = Executors.newSingleThreadExecutor();
 
@@ -108,7 +112,7 @@ public class LoginActivity extends AppCompatActivity {
 
             if (user.isEmpty()) {
                 txtMensajeLogin.setTextColor(Color.RED);
-                txtMensajeLogin.setText("Escriba el nombre de usuario a asociar");
+                txtMensajeLogin.setText("Escriba el correo del usuario a asociar");
                 return;
             }
             if (!claveAdmin.equals(CLAVE_MAESTRA_ADMIN)) {
@@ -121,6 +125,19 @@ public class LoginActivity extends AppCompatActivity {
             modoRegistroFacial = true;
             verificarPermisosYCamara();
         });
+    }
+
+    /**
+     * Comprueba si existe una sesión activa en FirebaseAuth al iniciar la actividad
+     * para redirigir directamente a MainActivity sin volver a solicitar credenciales.
+     */
+    @Override
+    protected void onStart() {
+        super.onStart();
+        FirebaseUser currentUser = mAuth.getCurrentUser();
+        if (currentUser != null && currentUser.getEmail() != null) {
+            accederSistema(currentUser.getEmail());
+        }
     }
 
     /**
@@ -247,7 +264,7 @@ public class LoginActivity extends AppCompatActivity {
     /**
      * Actualiza de forma parametrizada el vector biométrico facial asociado a un usuario en SQLite.
      *
-     * @param usuario      Nombre del operario registrado previamente.
+     * @param usuario      Correo del operario registrado previamente.
      * @param vectorFacial Descriptor facial serializado en texto.
      */
     private void guardarRostroEnBD(String usuario, String vectorFacial) {
@@ -271,7 +288,7 @@ public class LoginActivity extends AppCompatActivity {
 
     /**
      * Compara el vector facial capturado contra los registros almacenados en SQLite mediante
-     * distancia euclidiana y concede acceso si supera el umbral de tolerancia.
+     * distancia euclidiana, inicia sesión en FirebaseAuth si corresponde y concede acceso.
      *
      * @param vectorActualStr Vector facial capturado en tiempo real.
      */
@@ -279,6 +296,7 @@ public class LoginActivity extends AppCompatActivity {
         SQLiteDatabase db = dbHelper.getReadableDatabase();
         Cursor cursor = null;
         String usuarioIdentificado = null;
+        String passIdentificada = null;
         double menorDistancia = Double.MAX_VALUE;
         double UMBRAL_TOLERANCIA = 0.22;
         int totalRostrosRegistrados = 0;
@@ -286,7 +304,7 @@ public class LoginActivity extends AppCompatActivity {
         float[] vActual = parsearVector(vectorActualStr);
 
         try {
-            String query = "SELECT " + UsuarioEntry.COLUMN_USERNAME + ", " + UsuarioEntry.COLUMN_FACE_DATA +
+            String query = "SELECT " + UsuarioEntry.COLUMN_USERNAME + ", " + UsuarioEntry.COLUMN_PASSWORD + ", " + UsuarioEntry.COLUMN_FACE_DATA +
                     " FROM " + UsuarioEntry.TABLE_NAME +
                     " WHERE " + UsuarioEntry.COLUMN_FACE_DATA + " IS NOT NULL AND " +
                     UsuarioEntry.COLUMN_FACE_DATA + " != ''";
@@ -295,6 +313,7 @@ public class LoginActivity extends AppCompatActivity {
 
             while (cursor.moveToNext()) {
                 String usuario = cursor.getString(cursor.getColumnIndexOrThrow(UsuarioEntry.COLUMN_USERNAME));
+                String pass = cursor.getString(cursor.getColumnIndexOrThrow(UsuarioEntry.COLUMN_PASSWORD));
                 String faceData = cursor.getString(cursor.getColumnIndexOrThrow(UsuarioEntry.COLUMN_FACE_DATA));
 
                 if (faceData != null && faceData.trim().length() > 5) {
@@ -305,6 +324,7 @@ public class LoginActivity extends AppCompatActivity {
                     if (dist < menorDistancia) {
                         menorDistancia = dist;
                         usuarioIdentificado = usuario;
+                        passIdentificada = pass;
                     }
                 }
             }
@@ -328,7 +348,13 @@ public class LoginActivity extends AppCompatActivity {
         }
 
         Toast.makeText(this, "¡Bienvenido/a " + usuarioIdentificado + "!", Toast.LENGTH_SHORT).show();
-        accederSistema(usuarioIdentificado);
+        final String finalUser = usuarioIdentificado;
+        if (finalUser.contains("@") && passIdentificada != null) {
+            mAuth.signInWithEmailAndPassword(finalUser, passIdentificada)
+                    .addOnCompleteListener(task -> accederSistema(finalUser));
+        } else {
+            accederSistema(finalUser);
+        }
     }
 
     /**
@@ -376,33 +402,54 @@ public class LoginActivity extends AppCompatActivity {
     }
 
     /**
-     * Valida las credenciales ingresadas contra SQLite mediante consulta parametrizada.
+     * Autentica las credenciales ingresadas mediante Firebase Authentication (correo y contraseña)
+     * con respaldo automático contra SQLite si no hay conectividad.
      */
     private void iniciarSesion() {
-        String user = edtUsuario.getText().toString().trim();
+        String email = edtUsuario.getText().toString().trim();
         String pass = edtClave.getText().toString().trim();
 
-        if (user.isEmpty() || pass.isEmpty()) {
+        if (email.isEmpty() || pass.isEmpty()) {
             txtMensajeLogin.setTextColor(Color.RED);
-            txtMensajeLogin.setText("Complete usuario y contraseña");
+            txtMensajeLogin.setText("Complete correo y contraseña");
             return;
         }
 
+        txtMensajeLogin.setTextColor(Color.parseColor("#1976D2"));
+        txtMensajeLogin.setText("Iniciando sesión en Firebase...");
+
+        mAuth.signInWithEmailAndPassword(email, pass)
+                .addOnSuccessListener(authResult -> {
+                    FirebaseUser user = mAuth.getCurrentUser();
+                    String nombre = (user != null && user.getEmail() != null) ? user.getEmail() : email;
+                    Toast.makeText(this, "Sesión Cloud iniciada", Toast.LENGTH_SHORT).show();
+                    accederSistema(nombre);
+                })
+                .addOnFailureListener(e -> {
+                    if (validarLoginOffline(email, pass)) {
+                        Toast.makeText(this, "Acceso Offline SQLite", Toast.LENGTH_SHORT).show();
+                        accederSistema(email);
+                    } else {
+                        txtMensajeLogin.setTextColor(Color.RED);
+                        txtMensajeLogin.setText("Error de acceso: " + e.getMessage());
+                    }
+                });
+    }
+
+    /**
+     * Verifica credenciales en SQLite cuando el dispositivo opera sin conexión a internet.
+     *
+     * @param user Correo o nombre de usuario.
+     * @param pass Contraseña ingresada.
+     * @return true si las credenciales coinciden localmente; false en caso contrario.
+     */
+    private boolean validarLoginOffline(String user, String pass) {
         SQLiteDatabase db = dbHelper.getReadableDatabase();
         Cursor cursor = null;
-
         try {
             String selection = UsuarioEntry.COLUMN_USERNAME + " = ? AND " + UsuarioEntry.COLUMN_PASSWORD + " = ?";
-            String[] selectionArgs = { user, pass };
-
-            cursor = db.query(UsuarioEntry.TABLE_NAME, null, selection, selectionArgs, null, null, null);
-
-            if (cursor.moveToFirst()) {
-                accederSistema(user);
-            } else {
-                txtMensajeLogin.setTextColor(Color.RED);
-                txtMensajeLogin.setText("Usuario o contraseña incorrectos");
-            }
+            cursor = db.query(UsuarioEntry.TABLE_NAME, null, selection, new String[]{user, pass}, null, null, null);
+            return cursor.moveToFirst();
         } finally {
             if (cursor != null) cursor.close();
             db.close();
@@ -410,16 +457,17 @@ public class LoginActivity extends AppCompatActivity {
     }
 
     /**
-     * Registra un nuevo operario en SQLite previa verificación de la clave maestra de administrador.
+     * Registra un nuevo operario en Firebase Authentication y guarda su respaldo en SQLite
+     * previa verificación de la clave maestra de administrador.
      */
     private void registrarUsuario() {
-        String nuevoUser = edtUsuario.getText().toString().trim();
+        String nuevoEmail = edtUsuario.getText().toString().trim();
         String nuevaPass = edtClave.getText().toString().trim();
         String claveAdmin = edtClaveAdmin.getText().toString().trim();
 
-        if (nuevoUser.isEmpty() || nuevaPass.isEmpty()) {
+        if (nuevoEmail.isEmpty() || nuevaPass.length() < 6) {
             txtMensajeLogin.setTextColor(Color.RED);
-            txtMensajeLogin.setText("Escriba el usuario y clave a registrar arriba");
+            txtMensajeLogin.setText("Ingrese un correo válido y contraseña de al menos 6 caracteres");
             return;
         }
 
@@ -429,30 +477,46 @@ public class LoginActivity extends AppCompatActivity {
             return;
         }
 
-        SQLiteDatabase db = dbHelper.getWritableDatabase();
+        txtMensajeLogin.setTextColor(Color.parseColor("#1976D2"));
+        txtMensajeLogin.setText("Registrando en Firebase Auth...");
 
+        mAuth.createUserWithEmailAndPassword(nuevoEmail, nuevaPass)
+                .addOnCompleteListener(task -> {
+                    if (task.isSuccessful()) {
+                        guardarUsuarioLocalSQLite(nuevoEmail, nuevaPass);
+                        FirebaseUser user = mAuth.getCurrentUser();
+                        String uid = (user != null) ? user.getUid() : "";
+                        txtMensajeLogin.setTextColor(Color.parseColor("#4CAF50"));
+                        txtMensajeLogin.setText("¡Registro OK (" + uid.substring(0, Math.min(6, uid.length())) + ")! Ahora asocie su rostro.");
+                        edtClaveAdmin.setText("");
+                    } else {
+                        String msg = (task.getException() != null) ? task.getException().getMessage() : "Error al registrar";
+                        txtMensajeLogin.setTextColor(Color.RED);
+                        txtMensajeLogin.setText("Fallo: " + msg);
+                    }
+                });
+    }
+
+    /**
+     * Almacena el operario en SQLite para soportar reconocimiento facial y respaldo offline.
+     *
+     * @param email Correo electrónico registrado.
+     * @param pass  Contraseña asociada.
+     */
+    private void guardarUsuarioLocalSQLite(String email, String pass) {
+        SQLiteDatabase db = dbHelper.getWritableDatabase();
         try {
             ContentValues values = new ContentValues();
-            values.put(UsuarioEntry.COLUMN_USERNAME, nuevoUser);
-            values.put(UsuarioEntry.COLUMN_PASSWORD, nuevaPass);
-
-            long resultado = db.insert(UsuarioEntry.TABLE_NAME, null, values);
-
-            if (resultado != -1) {
-                txtMensajeLogin.setTextColor(Color.parseColor("#4CAF50"));
-                txtMensajeLogin.setText("¡Usuario creado! Ahora presione '2. Escanear y Asociar Rostro'");
-                edtClaveAdmin.setText("");
-            } else {
-                txtMensajeLogin.setTextColor(Color.RED);
-                txtMensajeLogin.setText("El usuario ya existe");
-            }
+            values.put(UsuarioEntry.COLUMN_USERNAME, email);
+            values.put(UsuarioEntry.COLUMN_PASSWORD, pass);
+            db.insertWithOnConflict(UsuarioEntry.TABLE_NAME, null, values, SQLiteDatabase.CONFLICT_IGNORE);
         } finally {
             db.close();
         }
     }
 
     /**
-     * Inicia MainActivity transfiriendo el nombre del operario autenticado mediante Intent Extra.
+     * Inicia MainActivity transfiriendo el correo del operario autenticado mediante Intent Extra.
      *
      * @param nombreUsuario Identificador del usuario que inicia turno.
      */

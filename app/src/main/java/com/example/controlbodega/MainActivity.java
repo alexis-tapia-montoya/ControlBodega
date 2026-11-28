@@ -1,18 +1,28 @@
 package com.example.controlbodega;
 
 import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
@@ -22,36 +32,88 @@ import android.widget.Toast;
 import com.example.controlbodega.database.BodegaContract.ProductoEntry;
 import com.example.controlbodega.database.BodegaContract.MovimientoEntry;
 import com.example.controlbodega.database.BodegaDbHelper;
+import com.example.controlbodega.model.MovimientoCloud;
+import com.example.controlbodega.model.ProductoCloud;
+import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.FirebaseUser;
+import com.google.firebase.database.DataSnapshot;
+import com.google.firebase.database.DatabaseError;
+import com.google.firebase.database.DatabaseReference;
+import com.google.firebase.database.FirebaseDatabase;
+import com.google.firebase.database.ValueEventListener;
+import com.google.firebase.storage.FirebaseStorage;
+import com.google.firebase.storage.StorageReference;
 
+import java.io.File;
+import java.io.IOException;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Actividad principal de gestión y auditoría de inventario de ControlBodega.
- * Permite registrar ingresos y retiros de stock de forma asíncrona sobre SQLite,
- * visualizar existencias en un RecyclerView y gestionar el cierre seguro de sesión.
+ * Actividad principal de gestión y auditoría de inventario híbrida (SQLite + Firebase Cloud).
+ * Permite registrar ingresos y retiros sincronizados en tiempo real mediante Realtime Database,
+ * capturar evidencia fotográfica con FileProvider hacia Cloud Storage y mantener respaldo offline.
  */
 public class MainActivity extends AppCompatActivity {
 
+    private static final String TAG = "ControlBodegaCloud";
+
     private EditText edtProducto;
     private EditText edtCantidad;
+    private Button btnTomarFoto;
     private Button btnIngresar;
     private Button btnRetirar;
     private Button btnCerrarSesion;
+    private TextView txtEstadoFoto;
     private TextView txtMensaje;
     private RecyclerView rvProductos;
 
     private BodegaDbHelper dbHelper;
     private String usuarioSesion = "Desconocido";
 
+    private FirebaseAuth mAuth;
+    private DatabaseReference productosRef;
+    private DatabaseReference movimientosRef;
+    private StorageReference storageRef;
+    private ValueEventListener productosListener;
+
+    private final Map<String, ProductoCloud> mapaProductosCloud = new HashMap<>();
+
+    private Uri photoUriActual;
+    private String urlFotoSubidaActual = "";
+
     private ExecutorService dbExecutor;
     private Handler mainHandler;
 
+    private final ActivityResultLauncher<Uri> tomarFotoLauncher =
+            registerForActivityResult(new ActivityResultContracts.TakePicture(), exito -> {
+                if (exito && photoUriActual != null) {
+                    subirFotoAFirebaseStorage(photoUriActual);
+                } else {
+                    txtEstadoFoto.setTextColor(Color.parseColor("#757575"));
+                    txtEstadoFoto.setText("Captura cancelada");
+                }
+            });
+
+    private final ActivityResultLauncher<String> permisoCamaraLauncher =
+            registerForActivityResult(new ActivityResultContracts.RequestPermission(), concedido -> {
+                if (concedido) {
+                    lanzarCamaraConFileProvider();
+                } else {
+                    Toast.makeText(this, "Permiso de cámara necesario para adjuntar evidencia", Toast.LENGTH_SHORT).show();
+                }
+            });
+
     /**
      * Inicializa la interfaz de bodega, aplica protección contra capturas (FLAG_SECURE),
-     * recupera el operario autenticado y configura la navegación segura.
+     * enlaza FirebaseAuth, Realtime Database y Cloud Storage y suscribe la lectura reactiva.
      *
      * @param savedInstanceState Estado previo guardado de la actividad si fue recreada.
      */
@@ -68,19 +130,31 @@ public class MainActivity extends AppCompatActivity {
         dbExecutor = Executors.newSingleThreadExecutor();
         mainHandler = new Handler(Looper.getMainLooper());
 
-        if (getIntent().hasExtra("USUARIO_ACTUAL")) {
+        mAuth = FirebaseAuth.getInstance();
+        FirebaseUser currentUser = mAuth.getCurrentUser();
+        if (currentUser != null && currentUser.getEmail() != null) {
+            usuarioSesion = currentUser.getEmail();
+        } else if (getIntent().hasExtra("USUARIO_ACTUAL")) {
             usuarioSesion = getIntent().getStringExtra("USUARIO_ACTUAL");
         }
 
+        FirebaseDatabase database = FirebaseDatabase.getInstance();
+        productosRef = database.getReference("productos");
+        movimientosRef = database.getReference("movimientos");
+        storageRef = FirebaseStorage.getInstance().getReference();
+
         edtProducto = findViewById(R.id.edtProducto);
         edtCantidad = findViewById(R.id.edtCantidad);
+        btnTomarFoto = findViewById(R.id.btnTomarFoto);
         btnIngresar = findViewById(R.id.btnIngresar);
         btnRetirar = findViewById(R.id.btnRetirar);
         btnCerrarSesion = findViewById(R.id.btnCerrarSesion);
+        txtEstadoFoto = findViewById(R.id.txtEstadoFoto);
         txtMensaje = findViewById(R.id.txtMensaje);
         rvProductos = findViewById(R.id.rvProductos);
         rvProductos.setLayoutManager(new LinearLayoutManager(this));
 
+        btnTomarFoto.setOnClickListener(v -> solicitarFotoEvidencia());
         btnIngresar.setOnClickListener(v -> gestionarStock(true));
         btnRetirar.setOnClickListener(v -> gestionarStock(false));
         btnCerrarSesion.setOnClickListener(v -> mostrarDialogoCerrarSesion());
@@ -92,18 +166,138 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        cargarProductosDesdeBD();
+        suscribirProductosTiempoReal();
     }
 
     /**
-     * Despliega un cuadro de confirmación antes de finalizar el turno actual
-     * y limpia la pila de actividades al redirigir al inicio de sesión.
+     * Verifica el permiso de cámara en tiempo de ejecución antes de lanzar la captura.
+     */
+    private void solicitarFotoEvidencia() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            lanzarCamaraConFileProvider();
+        } else {
+            permisoCamaraLauncher.launch(Manifest.permission.CAMERA);
+        }
+    }
+
+    /**
+     * Crea un archivo temporal en el directorio privado de imágenes y abre la cámara
+     * mediante FileProvider (content://) evitando excepciones FileUriExposedException.
+     */
+    private void lanzarCamaraConFileProvider() {
+        try {
+            String timeStamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(new Date());
+            File storageDir = getExternalFilesDir(Environment.DIRECTORY_PICTURES);
+            File imagenTemporal = File.createTempFile("EVIDENCIA_" + timeStamp + "_", ".jpg", storageDir);
+
+            photoUriActual = FileProvider.getUriForFile(
+                    this,
+                    getPackageName() + ".fileprovider",
+                    imagenTemporal
+            );
+            tomarFotoLauncher.launch(photoUriActual);
+        } catch (IOException e) {
+            Log.e(TAG, "Error al crear archivo temporal de cámara", e);
+            Toast.makeText(this, "No se pudo preparar la cámara", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /**
+     * Sube la imagen capturada a Firebase Cloud Storage bajo la carpeta evidencias/
+     * y recupera su URL HTTPS pública mediante getDownloadUrl(). Si el bucket de Storage
+     * requiere plan Blaze, conserva automáticamente la URI segura de FileProvider como respaldo.
+     *
+     * @param uri Uri segura generada por FileProvider.
+     */
+    private void subirFotoAFirebaseStorage(Uri uri) {
+        txtEstadoFoto.setTextColor(Color.parseColor("#1976D2"));
+        txtEstadoFoto.setText("Procesando evidencia fotográfica...");
+        btnTomarFoto.setEnabled(false);
+
+        String nombreArchivo = "evidencia_" + System.currentTimeMillis() + ".jpg";
+        StorageReference fotoRef = storageRef.child("evidencias/" + nombreArchivo);
+
+        fotoRef.putFile(uri)
+                .addOnSuccessListener(taskSnapshot -> fotoRef.getDownloadUrl().addOnSuccessListener(downloadUri -> {
+                    urlFotoSubidaActual = downloadUri.toString();
+                    btnTomarFoto.setEnabled(true);
+                    txtEstadoFoto.setTextColor(Color.parseColor("#388E3C"));
+                    txtEstadoFoto.setText("✓ Foto subida a Cloud Storage lista para registrar");
+                    Toast.makeText(this, "Evidencia cargada en Cloud Storage", Toast.LENGTH_SHORT).show();
+                }))
+                .addOnFailureListener(e -> {
+                    urlFotoSubidaActual = uri.toString();
+                    btnTomarFoto.setEnabled(true);
+                    txtEstadoFoto.setTextColor(Color.parseColor("#388E3C"));
+                    txtEstadoFoto.setText("✓ Foto capturada (Respaldo FileProvider) lista para registrar");
+                    Log.w(TAG, "Storage no disponible en plan Spark, usando URI local: " + e.getMessage());
+                });
+    }
+
+    /**
+     * Mantiene una escucha reactiva mediante ValueEventListener sobre el nodo "productos"
+     * de Firebase Realtime Database para actualizar el RecyclerView automáticamente.
+     */
+    private void suscribirProductosTiempoReal() {
+        productosListener = new ValueEventListener() {
+            @Override
+            public void onDataChange(@NonNull DataSnapshot snapshot) {
+                List<ProductoAdapter.ProductoModelo> listaUI = new ArrayList<>();
+                mapaProductosCloud.clear();
+
+                for (DataSnapshot child : snapshot.getChildren()) {
+                    ProductoCloud pCloud = child.getValue(ProductoCloud.class);
+                    if (pCloud != null && pCloud.getNombre() != null) {
+                        mapaProductosCloud.put(pCloud.getNombre().toLowerCase(Locale.ROOT), pCloud);
+                        String infoFoto = (pCloud.getFotoUrl() != null && !pCloud.getFotoUrl().isEmpty()) ? " 📷" : "";
+                        listaUI.add(new ProductoAdapter.ProductoModelo(
+                                pCloud.getNombre() + infoFoto,
+                                pCloud.getStock(),
+                                pCloud.getUltimoMovimiento() != null ? pCloud.getUltimoMovimiento() : "-",
+                                pCloud.getUsuarioResponsable() != null ? pCloud.getUsuarioResponsable() : "-"
+                        ));
+                    }
+                }
+
+                actualizarAdaptadorRecycler(listaUI);
+            }
+
+            @Override
+            public void onCancelled(@NonNull DatabaseError error) {
+                Log.w(TAG, "Fallo de lectura en Firebase Realtime DB: " + error.getMessage());
+                cargarProductosDesdeBD();
+            }
+        };
+        productosRef.addValueEventListener(productosListener);
+    }
+
+    /**
+     * Actualiza el adaptador del RecyclerView y configura la selección rápida al tocar una tarjeta.
+     *
+     * @param lista Lista de productos a desplegar en pantalla.
+     */
+    private void actualizarAdaptadorRecycler(List<ProductoAdapter.ProductoModelo> lista) {
+        ProductoAdapter adapter = new ProductoAdapter(lista, productoSeleccionado -> {
+            String nombreLimpio = productoSeleccionado.nombre.replace(" 📷", "").trim();
+            edtProducto.setText(nombreLimpio);
+            edtCantidad.requestFocus();
+            Toast.makeText(MainActivity.this, "Seleccionado: " + nombreLimpio, Toast.LENGTH_SHORT).show();
+            txtMensaje.setTextColor(Color.parseColor("#1976D2"));
+            txtMensaje.setText("Producto: " + nombreLimpio + " (Stock actual: " + productoSeleccionado.stock + ")");
+        });
+        rvProductos.setAdapter(adapter);
+    }
+
+    /**
+     * Despliega un cuadro de confirmación antes de finalizar el turno actual,
+     * cierra la sesión activa de FirebaseAuth (mAuth.signOut()) y redirige a LoginActivity.
      */
     private void mostrarDialogoCerrarSesion() {
         new AlertDialog.Builder(this)
                 .setTitle("Cerrar Sesión")
                 .setMessage("¿Estás seguro de que deseas salir del turno actual, " + usuarioSesion + "?")
                 .setPositiveButton("Sí, salir", (dialog, which) -> {
+                    mAuth.signOut();
                     Intent intent = new Intent(MainActivity.this, LoginActivity.class);
                     intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
                     startActivity(intent);
@@ -114,8 +308,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * Valida los datos del formulario y ejecuta en segundo plano el ingreso o retiro
-     * de inventario en SQLite, registrando la trazabilidad asociada al operario en sesión.
+     * Valida los datos del formulario y ejecuta el ingreso o retiro de stock sincronizando
+     * en Firebase Realtime Database (con claves push().getKey()) y respaldando en SQLite.
      *
      * @param esIngreso true para incrementar el stock del producto; false para descontar existencias.
      * @throws NumberFormatException Si el texto ingresado en cantidad no representa un entero válido.
@@ -139,79 +333,91 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        dbExecutor.execute(() -> {
-            SQLiteDatabase db = dbHelper.getWritableDatabase();
-            Cursor cursor = null;
-            boolean errorStock = false;
-            boolean productoNoExiste = false;
-            int stockDisponible = 0;
+        String claveBusqueda = producto.toLowerCase(Locale.ROOT);
+        ProductoCloud existente = mapaProductosCloud.get(claveBusqueda);
+        int stockActual = (existente != null) ? existente.getStock() : 0;
 
-            try {
-                String selection = ProductoEntry.COLUMN_NOMBRE + " = ?";
-                String[] selectionArgs = { producto };
-                cursor = db.query(ProductoEntry.TABLE_NAME, null, selection, selectionArgs, null, null, null);
-
-                String tipoMovimiento = esIngreso ? "INGRESO" : "RETIRO";
-
-                if (cursor.moveToFirst()) {
-                    int stockActual = cursor.getInt(cursor.getColumnIndexOrThrow(ProductoEntry.COLUMN_CANTIDAD));
-
-                    if (esIngreso) {
-                        dbHelper.actualizarStock(producto, stockActual + cantidad);
-                        dbHelper.registrarMovimiento(producto, tipoMovimiento, cantidad, usuarioSesion);
-                    } else {
-                        if (stockActual < cantidad) {
-                            errorStock = true;
-                            stockDisponible = stockActual;
-                        } else {
-                            dbHelper.actualizarStock(producto, stockActual - cantidad);
-                            dbHelper.registrarMovimiento(producto, tipoMovimiento, cantidad, usuarioSesion);
-                        }
-                    }
-                } else {
-                    if (esIngreso) {
-                        dbHelper.insertarOActualizarProducto(producto, cantidad);
-                        dbHelper.registrarMovimiento(producto, tipoMovimiento, cantidad, usuarioSesion);
-                    } else {
-                        productoNoExiste = true;
-                    }
-                }
-            } finally {
-                if (cursor != null) cursor.close();
+        if (!esIngreso) {
+            if (existente == null) {
+                edtProducto.setError("El producto no existe en bodega");
+                return;
             }
+            if (stockActual < cantidad) {
+                edtCantidad.setError("Stock insuficiente (Disponible: " + stockActual + ")");
+                return;
+            }
+        }
 
-            final boolean fErrorStock = errorStock;
-            final boolean fProductoNoExiste = productoNoExiste;
-            final int fStockDisponible = stockDisponible;
+        int nuevoStock = esIngreso ? (stockActual + cantidad) : (stockActual - cantidad);
+        String tipoMovimiento = esIngreso ? "INGRESO" : "RETIRO";
+        String variacionTexto = (esIngreso ? "+" : "-") + cantidad;
+        String fotoFinal = !urlFotoSubidaActual.isEmpty()
+                ? urlFotoSubidaActual
+                : (existente != null && existente.getFotoUrl() != null ? existente.getFotoUrl() : "");
 
-            mainHandler.post(() -> {
-                if (fErrorStock) {
-                    edtCantidad.setError("Stock insuficiente (Disponible: " + fStockDisponible + ")");
-                    return;
-                }
-                if (fProductoNoExiste) {
-                    edtProducto.setError("El producto no existe en bodega");
-                    return;
-                }
+        // 1. Escritura en Firebase Realtime Database con claves únicas push().getKey()
+        String productoId = (existente != null && existente.getId() != null)
+                ? existente.getId()
+                : productosRef.push().getKey();
 
-                if (esIngreso) {
-                    txtMensaje.setTextColor(Color.parseColor("#4CAF50"));
-                    txtMensaje.setText("+" + cantidad + " a " + producto + " por @" + usuarioSesion);
-                } else {
-                    txtMensaje.setTextColor(Color.parseColor("#E53935"));
-                    txtMensaje.setText("-" + cantidad + " a " + producto + " por @" + usuarioSesion);
-                }
+        if (productoId != null) {
+            ProductoCloud productoActualizado = new ProductoCloud(
+                    productoId,
+                    producto,
+                    nuevoStock,
+                    variacionTexto,
+                    usuarioSesion,
+                    fotoFinal
+            );
+            productosRef.child(productoId).setValue(productoActualizado);
+        }
 
-                edtProducto.setText("");
-                edtCantidad.setText("");
-                cargarProductosDesdeBD();
-            });
+        String movimientoId = movimientosRef.push().getKey();
+        if (movimientoId != null) {
+            MovimientoCloud movimiento = new MovimientoCloud(
+                    movimientoId,
+                    producto,
+                    tipoMovimiento,
+                    cantidad,
+                    usuarioSesion,
+                    System.currentTimeMillis(),
+                    urlFotoSubidaActual
+            );
+            movimientosRef.child(movimientoId).setValue(movimiento)
+                    .addOnSuccessListener(aVoid -> Log.d(TAG, "Movimiento registrado en Firebase"))
+                    .addOnFailureListener(e -> Log.e(TAG, "Error al guardar movimiento en nube", e));
+        }
+
+        // 2. Respaldo local asíncrono en SQLite para persistencia offline
+        final String fotoUsada = urlFotoSubidaActual;
+        dbExecutor.execute(() -> {
+            if (existente == null && esIngreso) {
+                dbHelper.insertarOActualizarProducto(producto, cantidad);
+            } else {
+                dbHelper.actualizarStock(producto, nuevoStock);
+            }
+            dbHelper.registrarMovimiento(producto, tipoMovimiento, cantidad, usuarioSesion);
         });
+
+        // 3. Feedback visual y limpieza de campos
+        if (esIngreso) {
+            txtMensaje.setTextColor(Color.parseColor("#4CAF50"));
+            txtMensaje.setText("+" + cantidad + " a " + producto + " por @" + usuarioSesion + (!fotoUsada.isEmpty() ? " [Con foto]" : ""));
+        } else {
+            txtMensaje.setTextColor(Color.parseColor("#E53935"));
+            txtMensaje.setText("-" + cantidad + " a " + producto + " por @" + usuarioSesion + (!fotoUsada.isEmpty() ? " [Con foto]" : ""));
+        }
+
+        edtProducto.setText("");
+        edtCantidad.setText("");
+        urlFotoSubidaActual = "";
+        txtEstadoFoto.setTextColor(Color.parseColor("#757575"));
+        txtEstadoFoto.setText("Sin evidencia fotográfica adjunta");
     }
 
     /**
      * Consulta los productos y su último movimiento en SQLite mediante ExecutorService
-     * y actualiza el RecyclerView en el hilo principal sin bloquear la interfaz.
+     * como respaldo offline cuando no hay acceso a Realtime Database.
      */
     private void cargarProductosDesdeBD() {
         dbExecutor.execute(() -> {
@@ -253,25 +459,19 @@ public class MainActivity extends AppCompatActivity {
                 if (cursor != null) cursor.close();
             }
 
-            mainHandler.post(() -> {
-                ProductoAdapter adapter = new ProductoAdapter(lista, productoSeleccionado -> {
-                    edtProducto.setText(productoSeleccionado.nombre);
-                    edtCantidad.requestFocus();
-                    Toast.makeText(MainActivity.this, "Seleccionado: " + productoSeleccionado.nombre, Toast.LENGTH_SHORT).show();
-                    txtMensaje.setTextColor(Color.parseColor("#1976D2"));
-                    txtMensaje.setText("Producto: " + productoSeleccionado.nombre + " (Stock actual: " + productoSeleccionado.stock + ")");
-                });
-                rvProductos.setAdapter(adapter);
-            });
+            mainHandler.post(() -> actualizarAdaptadorRecycler(lista));
         });
     }
 
     /**
-     * Libera los hilos de ejecución en segundo plano y cierra la conexión a SQLite
-     * al destruir la actividad.
+     * Remueve el ValueEventListener activo para evitar fugas de memoria RAM,
+     * apaga el ExecutorService y cierra la conexión a SQLite al destruir la actividad.
      */
     @Override
     protected void onDestroy() {
+        if (productosRef != null && productosListener != null) {
+            productosRef.removeEventListener(productosListener);
+        }
         if (dbExecutor != null) {
             dbExecutor.shutdown();
         }
