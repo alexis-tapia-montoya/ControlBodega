@@ -180,4 +180,6 @@ public class BodegaDbHelper extends SQLiteOpenHelper {
         values.put(MovimientoEntry.COLUMN_USUARIO, usuario);
         return db.insert(MovimientoEntry.TABLE_NAME, null, values);
     }
+
+
 }

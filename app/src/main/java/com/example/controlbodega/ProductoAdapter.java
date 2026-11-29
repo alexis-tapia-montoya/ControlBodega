@@ -54,18 +54,40 @@ public class ProductoAdapter extends RecyclerView.Adapter<ProductoAdapter.Produc
         void onProductoClick(ProductoModelo producto);
     }
 
+    /**
+     * Interfaz de escucha para capturar pulsación larga y ejecutar la eliminación del producto.
+     */
+    public interface OnProductoLongClickListener {
+        /**
+         * Se invoca cuando el usuario mantiene presionada una tarjeta de producto.
+         *
+         * @param producto Instancia del producto a eliminar.
+         */
+        void onProductoLongClick(ProductoModelo producto);
+    }
+
     private List<ProductoModelo> lista;
     private OnProductoClickListener listener;
+    private OnProductoLongClickListener longClickListener;
 
     /**
      * Inicializa el adaptador con la lista de productos y el manejador de clics.
      *
-     * @param lista    Colección de productos cargados desde SQLite.
+     * @param lista    Colección de productos cargados desde base de datos.
      * @param listener Callback ejecutado al seleccionar un producto.
      */
     public ProductoAdapter(List<ProductoModelo> lista, OnProductoClickListener listener) {
         this.lista = lista;
         this.listener = listener;
+    }
+
+    /**
+     * Asigna el escuchador de pulsación larga para eliminar registros del inventario.
+     *
+     * @param listener Callback ejecutado al mantener presionada una tarjeta.
+     */
+    public void setOnProductoLongClickListener(OnProductoLongClickListener listener) {
+        this.longClickListener = listener;
     }
 
     /**
@@ -107,6 +129,14 @@ public class ProductoAdapter extends RecyclerView.Adapter<ProductoAdapter.Produc
 
         holder.itemView.setOnClickListener(v -> {
             if (listener != null) listener.onProductoClick(p);
+        });
+
+        holder.itemView.setOnLongClickListener(v -> {
+            if (longClickListener != null) {
+                longClickListener.onProductoLongClick(p);
+                return true;
+            }
+            return false;
         });
     }
 

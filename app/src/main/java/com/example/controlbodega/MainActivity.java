@@ -58,8 +58,8 @@ import java.util.concurrent.Executors;
 
 /**
  * Actividad principal de gestión y auditoría de inventario híbrida (SQLite + Firebase Cloud).
- * Permite registrar ingresos y retiros sincronizados en tiempo real mediante Realtime Database,
- * capturar evidencia fotográfica con FileProvider hacia Cloud Storage y mantener respaldo offline.
+ * Permite registrar ingresos, retiros y eliminaciones sincronizadas en tiempo real mediante
+ * Realtime Database, capturar evidencia fotográfica con FileProvider y mantener respaldo offline.
  */
 public class MainActivity extends AppCompatActivity {
 
@@ -74,6 +74,9 @@ public class MainActivity extends AppCompatActivity {
     private TextView txtEstadoFoto;
     private TextView txtMensaje;
     private RecyclerView rvProductos;
+
+    private ProductoAdapter adapter;
+    private final List<ProductoAdapter.ProductoModelo> listaProductosUI = new ArrayList<>();
 
     private BodegaDbHelper dbHelper;
     private String usuarioSesion = "Desconocido";
@@ -154,6 +157,8 @@ public class MainActivity extends AppCompatActivity {
         rvProductos = findViewById(R.id.rvProductos);
         rvProductos.setLayoutManager(new LinearLayoutManager(this));
 
+        configurarAdaptadorRecycler();
+
         btnTomarFoto.setOnClickListener(v -> solicitarFotoEvidencia());
         btnIngresar.setOnClickListener(v -> gestionarStock(true));
         btnRetirar.setOnClickListener(v -> gestionarStock(false));
@@ -166,7 +171,47 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
+        cargarProductosDesdeBD();
         suscribirProductosTiempoReal();
+    }
+
+    /**
+     * Configura una instancia persistente de ProductoAdapter con selección por toque simple
+     * y eliminación mediante pulsación larga sobre cualquier tarjeta.
+     */
+    private void configurarAdaptadorRecycler() {
+        adapter = new ProductoAdapter(listaProductosUI, productoSeleccionado -> {
+            String nombreLimpio = productoSeleccionado.nombre.replace(" 📷", "").trim();
+            edtProducto.setText(nombreLimpio);
+            edtCantidad.requestFocus();
+            Toast.makeText(MainActivity.this, "Seleccionado: " + nombreLimpio, Toast.LENGTH_SHORT).show();
+            txtMensaje.setTextColor(Color.parseColor("#1976D2"));
+            txtMensaje.setText("Producto: " + nombreLimpio + " (Stock actual: " + productoSeleccionado.stock + ")");
+        });
+
+        adapter.setOnProductoLongClickListener(productoSeleccionado -> {
+            String nombreLimpio = productoSeleccionado.nombre.replace(" 📷", "").trim();
+            confirmarYEliminarProducto(nombreLimpio);
+        });
+
+        rvProductos.setAdapter(adapter);
+    }
+
+    /**
+     * Refresca al instante los elementos visibles en el RecyclerView a partir del mapa en memoria.
+     */
+    private void refrescarUIInventario() {
+        listaProductosUI.clear();
+        for (ProductoCloud pCloud : mapaProductosCloud.values()) {
+            String infoFoto = (pCloud.getFotoUrl() != null && !pCloud.getFotoUrl().isEmpty()) ? " 📷" : "";
+            listaProductosUI.add(new ProductoAdapter.ProductoModelo(
+                    pCloud.getNombre() + infoFoto,
+                    pCloud.getStock(),
+                    pCloud.getUltimoMovimiento() != null ? pCloud.getUltimoMovimiento() : "-",
+                    pCloud.getUsuarioResponsable() != null ? pCloud.getUsuarioResponsable() : "-"
+            ));
+        }
+        adapter.notifyDataSetChanged();
     }
 
     /**
@@ -242,24 +287,19 @@ public class MainActivity extends AppCompatActivity {
         productosListener = new ValueEventListener() {
             @Override
             public void onDataChange(@NonNull DataSnapshot snapshot) {
-                List<ProductoAdapter.ProductoModelo> listaUI = new ArrayList<>();
                 mapaProductosCloud.clear();
 
                 for (DataSnapshot child : snapshot.getChildren()) {
                     ProductoCloud pCloud = child.getValue(ProductoCloud.class);
                     if (pCloud != null && pCloud.getNombre() != null) {
+                        if (pCloud.getId() == null) {
+                            pCloud.setId(child.getKey());
+                        }
                         mapaProductosCloud.put(pCloud.getNombre().toLowerCase(Locale.ROOT), pCloud);
-                        String infoFoto = (pCloud.getFotoUrl() != null && !pCloud.getFotoUrl().isEmpty()) ? " 📷" : "";
-                        listaUI.add(new ProductoAdapter.ProductoModelo(
-                                pCloud.getNombre() + infoFoto,
-                                pCloud.getStock(),
-                                pCloud.getUltimoMovimiento() != null ? pCloud.getUltimoMovimiento() : "-",
-                                pCloud.getUsuarioResponsable() != null ? pCloud.getUsuarioResponsable() : "-"
-                        ));
                     }
                 }
 
-                actualizarAdaptadorRecycler(listaUI);
+                refrescarUIInventario();
             }
 
             @Override
@@ -272,20 +312,41 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * Actualiza el adaptador del RecyclerView y configura la selección rápida al tocar una tarjeta.
+     * Solicita confirmación al operario y elimina el producto tanto de Firebase Realtime Database
+     * como de la base de datos local SQLite (completando la operación Delete del CRUD).
      *
-     * @param lista Lista de productos a desplegar en pantalla.
+     * @param nombreProducto Nombre del producto a eliminar.
      */
-    private void actualizarAdaptadorRecycler(List<ProductoAdapter.ProductoModelo> lista) {
-        ProductoAdapter adapter = new ProductoAdapter(lista, productoSeleccionado -> {
-            String nombreLimpio = productoSeleccionado.nombre.replace(" 📷", "").trim();
-            edtProducto.setText(nombreLimpio);
-            edtCantidad.requestFocus();
-            Toast.makeText(MainActivity.this, "Seleccionado: " + nombreLimpio, Toast.LENGTH_SHORT).show();
-            txtMensaje.setTextColor(Color.parseColor("#1976D2"));
-            txtMensaje.setText("Producto: " + nombreLimpio + " (Stock actual: " + productoSeleccionado.stock + ")");
-        });
-        rvProductos.setAdapter(adapter);
+    private void confirmarYEliminarProducto(String nombreProducto) {
+        new AlertDialog.Builder(this)
+                .setTitle("Eliminar Producto")
+                .setMessage("¿Deseas eliminar \"" + nombreProducto + "\" del inventario permanentemente?")
+                .setPositiveButton("Eliminar", (dialog, which) -> {
+                    String claveBusqueda = nombreProducto.toLowerCase(Locale.ROOT);
+                    ProductoCloud existente = mapaProductosCloud.remove(claveBusqueda);
+
+                    // 1. Actualización inmediata en pantalla
+                    refrescarUIInventario();
+
+                    // 2. Eliminar en Firebase Realtime Database
+                    if (existente != null && existente.getId() != null) {
+                        productosRef.child(existente.getId()).removeValue()
+                                .addOnSuccessListener(aVoid -> Log.d(TAG, "Producto eliminado en Firebase"))
+                                .addOnFailureListener(e -> Log.e(TAG, "Error al eliminar en nube", e));
+                    }
+
+                    // 3. Eliminar en SQLite local y registrar auditoría
+                    dbExecutor.execute(() -> {
+                        dbHelper.eliminarProducto(nombreProducto);
+                        dbHelper.registrarMovimiento(nombreProducto, "ELIMINACION", 0, usuarioSesion);
+                    });
+
+                    txtMensaje.setTextColor(Color.parseColor("#D32F2F"));
+                    txtMensaje.setText("Producto eliminado: " + nombreProducto + " por @" + usuarioSesion);
+                    Toast.makeText(this, "Registro eliminado", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
     }
 
     /**
@@ -355,20 +416,25 @@ public class MainActivity extends AppCompatActivity {
                 ? urlFotoSubidaActual
                 : (existente != null && existente.getFotoUrl() != null ? existente.getFotoUrl() : "");
 
-        // 1. Escritura en Firebase Realtime Database con claves únicas push().getKey()
         String productoId = (existente != null && existente.getId() != null)
                 ? existente.getId()
                 : productosRef.push().getKey();
 
+        ProductoCloud productoActualizado = new ProductoCloud(
+                productoId,
+                producto,
+                nuevoStock,
+                variacionTexto,
+                usuarioSesion,
+                fotoFinal
+        );
+
+        // 1. Actualización inmediata en pantalla
+        mapaProductosCloud.put(claveBusqueda, productoActualizado);
+        refrescarUIInventario();
+
+        // 2. Escritura en Firebase Realtime Database con claves únicas push().getKey()
         if (productoId != null) {
-            ProductoCloud productoActualizado = new ProductoCloud(
-                    productoId,
-                    producto,
-                    nuevoStock,
-                    variacionTexto,
-                    usuarioSesion,
-                    fotoFinal
-            );
             productosRef.child(productoId).setValue(productoActualizado);
         }
 
@@ -388,7 +454,7 @@ public class MainActivity extends AppCompatActivity {
                     .addOnFailureListener(e -> Log.e(TAG, "Error al guardar movimiento en nube", e));
         }
 
-        // 2. Respaldo local asíncrono en SQLite para persistencia offline
+        // 3. Respaldo local asíncrono en SQLite para persistencia offline
         final String fotoUsada = urlFotoSubidaActual;
         dbExecutor.execute(() -> {
             if (existente == null && esIngreso) {
@@ -399,7 +465,7 @@ public class MainActivity extends AppCompatActivity {
             dbHelper.registrarMovimiento(producto, tipoMovimiento, cantidad, usuarioSesion);
         });
 
-        // 3. Feedback visual y limpieza de campos
+        // 4. Feedback visual y limpieza de campos
         if (esIngreso) {
             txtMensaje.setTextColor(Color.parseColor("#4CAF50"));
             txtMensaje.setText("+" + cantidad + " a " + producto + " por @" + usuarioSesion + (!fotoUsada.isEmpty() ? " [Con foto]" : ""));
@@ -417,11 +483,11 @@ public class MainActivity extends AppCompatActivity {
 
     /**
      * Consulta los productos y su último movimiento en SQLite mediante ExecutorService
-     * como respaldo offline cuando no hay acceso a Realtime Database.
+     * como carga inicial y respaldo offline cuando no hay acceso a Realtime Database.
      */
     private void cargarProductosDesdeBD() {
         dbExecutor.execute(() -> {
-            List<ProductoAdapter.ProductoModelo> lista = new ArrayList<>();
+            Map<String, ProductoCloud> mapaLocal = new HashMap<>();
             SQLiteDatabase db = dbHelper.getReadableDatabase();
             Cursor cursor = null;
 
@@ -453,13 +519,19 @@ public class MainActivity extends AppCompatActivity {
                     }
                     cursorMov.close();
 
-                    lista.add(new ProductoAdapter.ProductoModelo(nombreProd, cantidad, ultimoMovimientoTexto, usuarioResponsable));
+                    ProductoCloud pLocal = new ProductoCloud(null, nombreProd, cantidad, ultimoMovimientoTexto, usuarioResponsable, "");
+                    mapaLocal.put(nombreProd.toLowerCase(Locale.ROOT), pLocal);
                 }
             } finally {
                 if (cursor != null) cursor.close();
             }
 
-            mainHandler.post(() -> actualizarAdaptadorRecycler(lista));
+            mainHandler.post(() -> {
+                if (mapaProductosCloud.isEmpty() && !mapaLocal.isEmpty()) {
+                    mapaProductosCloud.putAll(mapaLocal);
+                    refrescarUIInventario();
+                }
+            });
         });
     }
 
