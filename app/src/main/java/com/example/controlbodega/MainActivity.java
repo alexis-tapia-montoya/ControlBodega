@@ -122,10 +122,10 @@ public class MainActivity extends AppCompatActivity {
      */
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        getWindow().setFlags(
-                WindowManager.LayoutParams.FLAG_SECURE,
-                WindowManager.LayoutParams.FLAG_SECURE
-        );
+        //getWindow().setFlags(
+           //     WindowManager.LayoutParams.FLAG_SECURE,
+         //       WindowManager.LayoutParams.FLAG_SECURE
+       // );
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
@@ -141,7 +141,9 @@ public class MainActivity extends AppCompatActivity {
             usuarioSesion = getIntent().getStringExtra("USUARIO_ACTUAL");
         }
 
-        FirebaseDatabase database = FirebaseDatabase.getInstance();
+        FirebaseDatabase database = FirebaseDatabase.getInstance(
+                "https://controlbodega-b7e72-default-rtdb.firebaseio.com"
+        );
         productosRef = database.getReference("productos");
         movimientosRef = database.getReference("movimientos");
         storageRef = FirebaseStorage.getInstance().getReference();
@@ -435,7 +437,9 @@ public class MainActivity extends AppCompatActivity {
 
         // 2. Escritura en Firebase Realtime Database con claves únicas push().getKey()
         if (productoId != null) {
-            productosRef.child(productoId).setValue(productoActualizado);
+            productosRef.child(productoId).setValue(productoActualizado)
+                    .addOnSuccessListener(aVoid -> Toast.makeText(this, "✓ Sincronizado en nube", Toast.LENGTH_SHORT).show())
+                    .addOnFailureListener(e -> Toast.makeText(this, "Error nube: " + e.getMessage(), Toast.LENGTH_LONG).show());
         }
 
         String movimientoId = movimientosRef.push().getKey();
